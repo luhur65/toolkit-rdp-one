@@ -1,6 +1,7 @@
 // RDP Cepat - login RDP sekali klik, dengan password dari file atau API rotasi.
 //
-// Daftar server, akun, dan sumber password dibaca dari konfigurasi.json di samping exe.
+// Daftar server, akun, dan sumber password dibaca dari konfigurasi.json di samping exe,
+// atau dari folder bersama kalau file itu berisi "pusat".
 // Tidak ada nama server atau password di kode ini. Format file dan API: lihat README.md.
 //
 // Build: klik dua kali build.cmd (memakai compiler bawaan Windows, tidak perlu instal apa pun).
@@ -21,13 +22,13 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
-using System.Xml.Serialization;
 
 [assembly: AssemblyTitle("RDP Cepat")]
 [assembly: AssemblyProduct("RDP Cepat")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 namespace RdpCepat
 {
@@ -44,7 +45,6 @@ namespace RdpCepat
     public class Akun
     {
         public string Nama = "";
-        [XmlElement("DariFile")]
         public bool Rotasi;     // true: password dari sumber rotasi, false: password bersama
         public Akun() { }
         public Akun(string nama, bool rotasi) { Nama = nama; Rotasi = rotasi; }
@@ -57,7 +57,6 @@ namespace RdpCepat
     }
 
     // Isi konfigurasi.json. Tidak memuat rahasia, jadi aman dibagikan bersama exe ke rekan satu kantor.
-    // Atribut Xml hanya untuk mengimpor pengaturan versi lama.
     public class Konfigurasi
     {
         public bool PakaiApi;
@@ -69,20 +68,53 @@ namespace RdpCepat
         public List<Akun> DaftarAkun = new List<Akun>();
         public List<Server> DaftarServer = new List<Server>();
 
-        static readonly string FolderExe = Path.GetDirectoryName(Application.ExecutablePath);
-        public static readonly string Lokasi = Path.Combine(FolderExe, "konfigurasi.json");
+        public DateTime Waktu;          // waktu ubah file saat dibaca, untuk mendeteksi perubahan oleh orang lain
+        public bool DariSalinan;        // folder bersama tidak terjangkau, jadi memakai salinan terakhir
+
+        const string NAMA_FILE = "konfigurasi.json";
+        public static readonly string LokasiLokal = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), NAMA_FILE);
+        static readonly string Salinan = Path.Combine(Rahasia.Folder, "konfigurasi-salinan.json");
+
+        // File yang sedang dipakai: LokasiLokal, atau file di folder bersama yang ditunjuk "pusat" di dalamnya.
+        static string lokasi = LokasiLokal;
+        public static string Lokasi { get { return lokasi; } }
+        public static bool Bersama { get { return lokasi != LokasiLokal; } }
 
         public static Konfigurasi Muat()
         {
-            ImporVersiLama();
+            DateTime waktu = DateTime.MinValue;
             Konfigurasi k = new Konfigurasi();
-            if (!File.Exists(Lokasi))
+            if (!File.Exists(LokasiLokal))
             {
+                lokasi = LokasiLokal;
                 k.DaftarAkun.Add(new Akun("administrator", false));
                 return k;
             }
 
-            Dictionary<string, object> d = Json.Urai(File.ReadAllText(Lokasi), "konfigurasi.json");
+            Dictionary<string, object> d = Json.Urai(Berkas.Baca(LokasiLokal, out waktu), NAMA_FILE);
+            string pusat = Json.Teks(d, "pusat").Trim();
+            lokasi = pusat == "" ? LokasiLokal : pusat;
+            if (Bersama)
+            {
+                string teks;
+                try
+                {
+                    teks = Berkas.Baca(lokasi, out waktu);
+                    d = Json.Urai(teks, NAMA_FILE + " di folder bersama");
+                    TulisSalinan(teks);
+                }
+                catch (IOException e)
+                {
+                    if (!File.Exists(Salinan))
+                        throw new Exception("Konfigurasi bersama tidak bisa dibaca:\n" + lokasi + "\n\n" + e.Message
+                            + "\n\nAlamat itu tertulis sebagai \"pusat\" di:\n" + LokasiLokal);
+                    d = Json.Urai(File.ReadAllText(Salinan), "Salinan " + NAMA_FILE);
+                    waktu = DateTime.MinValue;
+                    k.DariSalinan = true;
+                }
+            }
+            k.Waktu = waktu;
+
             string sumber = Json.Teks(d, "sumber").Trim().ToLowerInvariant();
             if (sumber != "file" && sumber != "api" && sumber != "")
                 throw new Exception("konfigurasi.json: \"sumber\" harus \"file\" atau \"api\".");
@@ -125,14 +157,15 @@ namespace RdpCepat
             if (DaftarAkun.Count == 0) throw new Exception("Isi minimal satu akun.");
         }
 
-        public void Simpan()
+        string KeJson(string pusat)
         {
             List<string> akun = new List<string>(), server = new List<string>();
             foreach (Akun a in DaftarAkun)
                 akun.Add("    { \"nama\": " + Json.Kutip(a.Nama) + ", \"password\": " + Json.Kutip(a.Rotasi ? "rotasi" : "bersama") + " }");
             foreach (Server v in DaftarServer)
                 server.Add("    { \"nama\": " + Json.Kutip(v.Nama) + ", \"alamat\": " + Json.Kutip(v.Alamat) + " }");
-            string isi = "{\r\n"
+            return "{\r\n"
+                + (pusat == "" ? "" : "  \"pusat\": " + Json.Kutip(pusat) + ",\r\n")
                 + "  \"sumber\": " + Json.Kutip(PakaiApi ? "api" : "file") + ",\r\n"
                 + "  \"file\": " + Json.Kutip(FilePassword) + ",\r\n"
                 + "  \"url_api\": " + Json.Kutip(UrlApi) + ",\r\n"
@@ -141,25 +174,42 @@ namespace RdpCepat
                 + "  \"akun\": [\r\n" + string.Join(",\r\n", akun.ToArray()) + "\r\n  ],\r\n"
                 + "  \"server\": [\r\n" + string.Join(",\r\n", server.ToArray()) + "\r\n  ]\r\n"
                 + "}\r\n";
-            try { File.WriteAllText(Lokasi, isi); }
-            catch (UnauthorizedAccessException)
-            {
-                throw new Exception("Tidak bisa menulis " + Lokasi
-                    + "\n\nFolder ini hanya bisa dibaca. Minta pengelola aplikasi mengubah konfigurasi.json.");
-            }
         }
 
-        // Versi 1.0 menyimpan pengaturan per user di config.xml. Diimpor sekali saja.
-        static void ImporVersiLama()
+        public void Simpan()
         {
-            string lama = Path.Combine(Rahasia.Folder, "config.xml");
-            if (!File.Exists(lama)) return;
-            Konfigurasi k;
-            using (StreamReader r = new StreamReader(lama))
-                k = (Konfigurasi)new XmlSerializer(typeof(Konfigurasi)).Deserialize(r);
-            k.Simpan();
-            File.Copy(lama, lama + ".lama", true);
-            File.Delete(lama);
+            string isi = KeJson("");
+            Waktu = Berkas.Tulis(Lokasi, isi, Waktu);
+            if (Bersama) TulisSalinan(isi);
+        }
+
+        // Mulai memakai file di folder bersama. Kalau filenya belum ada, dibuat dari pengaturan ini.
+        // Isi file lokal tetap disimpan di samping penunjuknya, supaya bisa kembali kapan saja.
+        public Konfigurasi PindahKe(string tujuan)
+        {
+            DateTime waktu;
+            if (Berkas.Ada(tujuan)) Json.Urai(Berkas.Baca(tujuan, out waktu), tujuan);
+            else Berkas.Tulis(tujuan, KeJson(""), DateTime.MinValue);
+            return TunjukKe(tujuan);
+        }
+
+        public Konfigurasi PakaiLokal() { return TunjukKe(""); }
+
+        Konfigurasi TunjukKe(string pusat)
+        {
+            Berkas.Tulis(LokasiLokal, KeJson(pusat), null);
+            return Muat();
+        }
+
+        static void TulisSalinan(string isi)
+        {
+            try
+            {
+                Directory.CreateDirectory(Rahasia.Folder);
+                File.WriteAllText(Salinan, isi);
+            }
+            catch (IOException) { }     // salinan hanya cadangan
+            catch (UnauthorizedAccessException) { }
         }
 
         // Nama PC dibaca saat aplikasi berjalan, jadi exe bisa disalin ke PC lain tanpa build ulang.
@@ -168,10 +218,79 @@ namespace RdpCepat
             get { return DomainOtomatis ? Environment.MachineName : Domain; }
         }
 
-        // Path relatif dihitung dari folder tempat exe berada.
+        // Path relatif dihitung dari folder konfigurasi.json yang sedang dipakai.
         public string PathFilePassword
         {
-            get { return Path.Combine(FolderExe, FilePassword); }
+            get { return Path.Combine(Path.GetDirectoryName(Lokasi), FilePassword); }
+        }
+    }
+
+    // Baca dan tulis file yang mungkin berada di folder jaringan. Folder jaringan yang mati bisa menahan
+    // Windows puluhan detik, jadi setiap operasi dibatasi. Semua kegagalan menjadi IOException berpesan jelas.
+    static class Berkas
+    {
+        const int BATAS_WAKTU_MS = 8000;
+
+        public static bool Ada(string path)
+        {
+            return Jalankan<bool>(path, () => File.Exists(path));
+        }
+
+        public static string Baca(string path, out DateTime waktu)
+        {
+            DateTime t = DateTime.MinValue;
+            string isi = Jalankan<string>(path, () =>
+            {
+                t = File.GetLastWriteTimeUtc(path);
+                using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (StreamReader r = new StreamReader(f)) return r.ReadToEnd();
+            });
+            waktu = t;
+            return isi;
+        }
+
+        // saatDibaca: waktu ubah file ketika isinya dibaca. Kalau sudah berbeda, orang lain menyimpan lebih dulu
+        // dan file tidak ditimpa. null: timpa tanpa memeriksa.
+        public static DateTime Tulis(string path, string isi, DateTime? saatDibaca)
+        {
+            return Jalankan<DateTime>(path, () =>
+            {
+                if (saatDibaca.HasValue && File.Exists(path) && File.GetLastWriteTimeUtc(path) != saatDibaca.Value)
+                    throw new IOException("File ini sudah diubah orang lain sejak Anda membukanya, jadi perubahan Anda belum disimpan.\n\n"
+                        + "Tutup Pengaturan, tunggu daftar server diperbarui, lalu ulangi.");
+                File.WriteAllText(path, isi);
+                return File.GetLastWriteTimeUtc(path);
+            });
+        }
+
+        // "rotate-*.json" menjadi file yang namanya paling akhir, cocok untuk nama bertanggal seperti rotate-2026-12-17.json.
+        public static string Terbaru(string path)
+        {
+            if (path.IndexOfAny(new[] { '*', '?' }) < 0) return path;
+            string[] cocok = Jalankan<string[]>(path, () => Directory.GetFiles(Path.GetDirectoryName(path), Path.GetFileName(path)));
+            if (cocok.Length == 0) throw new FileNotFoundException("File tidak ada:\n" + path);
+            Array.Sort(cocok, StringComparer.OrdinalIgnoreCase);
+            return cocok[cocok.Length - 1];
+        }
+
+        static T Jalankan<T>(string path, Func<T> kerja)
+        {
+            Task<T> t = Task.Run(kerja);
+            try
+            {
+                if (t.Wait(BATAS_WAKTU_MS)) return t.Result;
+            }
+            catch (AggregateException e)
+            {
+                Exception asli = e.InnerException;
+                if (asli is UnauthorizedAccessException)
+                    throw new IOException("Anda tidak punya izin untuk membuka atau mengubah file ini:\n" + path);
+                if (asli is FileNotFoundException) throw new FileNotFoundException("File tidak ada:\n" + path);
+                if (asli is DirectoryNotFoundException)
+                    throw new IOException("Folder tidak ada atau tidak terjangkau:\n" + Path.GetDirectoryName(path));
+                throw asli is IOException ? asli : new IOException(asli.Message);
+            }
+            throw new IOException("Folder tidak menjawab dalam " + BATAS_WAKTU_MS / 1000 + " detik:\n" + Path.GetDirectoryName(path));
         }
     }
 
@@ -263,6 +382,22 @@ namespace RdpCepat
             return d.TryGetValue(kunci, out v) ? Convert.ToString(v, CultureInfo.InvariantCulture) : "";
         }
 
+        public static List<string> DaftarTeks(Dictionary<string, object> d, string kunci)
+        {
+            List<string> hasil = new List<string>();
+            object v;
+            object[] isi = d.TryGetValue(kunci, out v) ? v as object[] : null;
+            if (isi != null) foreach (object o in isi) hasil.Add(Convert.ToString(o, CultureInfo.InvariantCulture).Trim());
+            return hasil;
+        }
+
+        // Objek kosong kalau kuncinya tidak ada.
+        public static Dictionary<string, object> Objek(Dictionary<string, object> d, string kunci)
+        {
+            object v;
+            return (d.TryGetValue(kunci, out v) ? v as Dictionary<string, object> : null) ?? new Dictionary<string, object>();
+        }
+
         public static List<Dictionary<string, object>> Daftar(Dictionary<string, object> d, string kunci)
         {
             List<Dictionary<string, object>> hasil = new List<Dictionary<string, object>>();
@@ -336,6 +471,7 @@ namespace RdpCepat
     class DataRotasi
     {
         public readonly List<EntriPassword> Isi = new List<EntriPassword>();
+        readonly Dictionary<string, string> gagal = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         static readonly Regex PolaSandi = new Regex(@"^\s*\*(.+?)\*\s*:\s*`(.+)`\s*$");
         static readonly Regex PolaWaktu = new Regex(@"^\s*Waktu\s*:\s*(\d{2}:\d{2}:\d{2} \d{2}-\d{2}-\d{4})");
@@ -369,6 +505,7 @@ namespace RdpCepat
         public static DataRotasi DariJson(string teks, string asal)
         {
             Dictionary<string, object> akar = Json.Urai(teks, asal);
+            if (akar.ContainsKey("servers")) return DariHasilRotasi(akar);
             string versi = Json.Teks(akar, "versi");
             if (versi != "1") throw new Exception(asal + ": \"versi\" harus 1, tetapi isinya \"" + versi + "\".");
 
@@ -385,6 +522,56 @@ namespace RdpCepat
                 if (e.Password != "") d.Isi.Add(e);
             }
             return d;
+        }
+
+        // Laporan dari script rotasi (rotate-vault-*.json). Hanya akun di successUsers yang diambil, yaitu yang
+        // passwordnya benar-benar sudah diganti. Password lain di laporan itu belum tentu berlaku, dan mencobanya
+        // bisa mengunci akun. Password database di file yang sama tidak dibaca.
+        static DataRotasi DariHasilRotasi(Dictionary<string, object> akar)
+        {
+            DataRotasi d = new DataRotasi();
+            foreach (Dictionary<string, object> b in Json.Daftar(akar, "servers"))
+            {
+                string server = Json.Teks(b, "cabang").Trim();
+                Dictionary<string, object> rdp = Json.Objek(b, "rdp_rotation");
+                if (Json.Teks(rdp, "status") != "SUCCESS" || Json.Teks(rdp, "changedReal") != "True")
+                {
+                    d.gagal[server] = Json.Teks(rdp, "dryRun") == "True" ? "DRY RUN" : Json.Teks(rdp, "status");
+                    continue;
+                }
+                DateTime t;
+                bool adaWaktu = DateTime.TryParseExact(Json.Teks(b, "last_run_at"), "dd-MM-yyyy HH:mm:ss",
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out t);
+                foreach (string akun in Json.DaftarTeks(rdp, "successUsers"))
+                {
+                    EntriPassword e = new EntriPassword();
+                    e.Server = server;
+                    e.Akun = akun;
+                    e.Password = Json.Teks(b, "generate_password_administrator");
+                    if (adaWaktu) e.Waktu = t;
+                    if (e.Password != "") d.Isi.Add(e);
+                }
+            }
+            return d;
+        }
+
+        public bool Memuat(string akun)
+        {
+            return Isi.Exists(delegate(EntriPassword e) { return e.Akun == null || e.Akun.Equals(akun, StringComparison.OrdinalIgnoreCase); });
+        }
+
+        // Penjelasan kenapa Cari tidak menemukan apa-apa.
+        public string Alasan(string server)
+        {
+            string status;
+            if (gagal.TryGetValue(server, out status))
+                return "Rotasi RDP di server itu tidak berhasil (status " + status + "), jadi password di file belum tentu berlaku.";
+            List<string> akun = new List<string>();
+            foreach (EntriPassword e in Isi)
+                if (e.Server.Equals(server, StringComparison.OrdinalIgnoreCase)) akun.Add(e.Akun);
+            return akun.Count > 0
+                ? "Untuk server itu, file hanya memuat password akun: " + string.Join(", ", akun.ToArray()) + "."
+                : "Nama server di Pengaturan harus sama dengan nama di file.";
         }
 
         // Kalau ada beberapa entri yang cocok, yang paling bawah yang dipakai.
@@ -408,28 +595,29 @@ namespace RdpCepat
         }
     }
 
-    // File txt atau JSON. Jenisnya dikenali dari isinya, jadi tidak perlu dipilih.
+    // Pesan txt, JSON sederhana, atau laporan script rotasi. Jenisnya dikenali dari isinya, jadi tidak perlu dipilih.
     class SumberFile : ISumberPassword
     {
-        readonly string path;
-        public SumberFile(string path) { this.path = path; }
+        readonly string pola;
+        public string Path;     // file yang benar-benar dibaca, setelah tanda * dicocokkan
+        public SumberFile(string pola) { this.pola = pola; }
 
         public DataRotasi Baca()
         {
-            if (!File.Exists(path)) throw new Exception("File password tidak ada:\n" + path + "\n\nPilih filenya di Pengaturan.");
-            string teks;
-            using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-            using (StreamReader r = new StreamReader(f)) teks = r.ReadToEnd();
+            DateTime waktu;
+            Path = Berkas.Terbaru(pola);
+            string teks = Berkas.Baca(Path, out waktu);
             return teks.TrimStart().StartsWith("{", StringComparison.Ordinal)
-                ? DataRotasi.DariJson(teks, Path.GetFileName(path)) : DataRotasi.DariTxt(teks);
+                ? DataRotasi.DariJson(teks, System.IO.Path.GetFileName(Path)) : DataRotasi.DariTxt(teks);
         }
 
         public EntriPassword Ambil(string server, string akun)
         {
-            EntriPassword e = Baca().Cari(server, akun);
+            DataRotasi d = Baca();
+            EntriPassword e = d.Cari(server, akun);
             if (e == null)
-                throw new Exception("Password " + akun + " untuk \"" + server + "\" tidak ditemukan di:\n" + path
-                    + "\n\nNama server di Pengaturan harus sama dengan nama di file.");
+                throw new Exception("Password " + akun + " untuk \"" + server + "\" tidak ditemukan di:\n" + Path
+                    + "\n\n" + d.Alasan(server));
             return e;
         }
     }
@@ -564,8 +752,14 @@ namespace RdpCepat
 
         static string SandiRotasi(IWin32Window pemilik, Konfigurasi k, Server server, Akun akun)
         {
-            EntriPassword e = k.PakaiApi ? DariApi(pemilik, k, server, akun)
-                : new SumberFile(k.PathFilePassword).Ambil(server.Nama, akun.Nama);
+            EntriPassword e;
+            if (k.PakaiApi) e = DariApi(pemilik, k, server, akun);
+            else
+            {
+                Cursor.Current = Cursors.WaitCursor;
+                try { e = new SumberFile(k.PathFilePassword).Ambil(server.Nama, akun.Nama); }
+                finally { Cursor.Current = Cursors.Default; }
+            }
             if (e == null) return null;
 
             if (Lama(e.Waktu, k) && MessageBox.Show(pemilik,
@@ -719,7 +913,12 @@ namespace RdpCepat
             {
                 d.Title = "Pilih file password rotasi";
                 d.Filter = "File password (*.txt;*.json)|*.txt;*.json|Semua file (*.*)|*.*";
-                return d.ShowDialog(pemilik) == DialogResult.OK ? d.FileName : null;
+                if (d.ShowDialog(pemilik) != DialogResult.OK) return null;
+
+                string nama = Path.GetFileName(d.FileName), pola = Regex.Replace(nama, @"\d{4}-?\d{2}-?\d{2}", "*");
+                if (pola == nama || MessageBox.Show(pemilik, "Nama file ini berisi tanggal. Selalu pakai file yang terbaru?\n\n" + pola,
+                        "RDP Cepat", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return d.FileName;
+                return Path.Combine(Path.GetDirectoryName(d.FileName), pola);
             }
         }
 
@@ -735,14 +934,16 @@ namespace RdpCepat
     {
         const int BINTANG = 0, NAMA = 1, LOGIN = 2, MENU = 3;
         const string PETUNJUK = "Klik tombol akun untuk login.";
+        const string PESAN_SALINAN = "Folder bersama tidak terjangkau. Memakai salinan terakhir.";
 
         Konfigurasi k;
-        DateTime waktuKonfigurasi = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
+        bool memeriksa;
+        string filePassword;                // file yang terakhir terbaca, atau null
         readonly Preferensi preferensi = new Preferensi();
         readonly TextBox cari = new TextBox();
         readonly DataGridView tabel = Ui.Tabel();
         readonly TableLayoutPanel peringatan = new TableLayoutPanel();
-        readonly Label teksPeringatan = Ui.Teks("");
+        readonly Label teksPeringatan = Ui.Baris("");
         readonly Button tindakan;
         readonly Label status = Ui.Baris(PETUNJUK);
         readonly Label infoSumber = Ui.Teks("");
@@ -811,7 +1012,9 @@ namespace RdpCepat
             Controls.Add(isi);
 
             // Kedua file bisa diubah di luar aplikasi, jadi dicek setiap jendela aktif lagi.
-            Activated += delegate { MuatUlangKalauBerubah(); PerbaruiInfoSumber(); };
+            Activated += delegate { PeriksaBerkas(); };
+            peringatan.Visible = false;
+            if (k.DariSalinan) status.Text = PESAN_SALINAN;
             SiapkanKolom();
             IsiTabel();
         }
@@ -1093,87 +1296,124 @@ namespace RdpCepat
             catch (Exception ex) { Ui.Galat(this, ex); }
         }
 
-        // ---- sumber password
+        // ---- konfigurasi dan file password
 
-        void PerbaruiInfoSumber()
+        void Pakai(Konfigurasi baru, string pesan)
         {
-            List<string> rotasi = new List<string>();
-            foreach (Akun a in k.DaftarAkun) if (a.Rotasi) rotasi.Add(a.Nama);
-            string masalah = null, info = "";
-            if (rotasi.Count > 0 && k.PakaiApi) info = "Password dari API " + new Uri(k.UrlApi).Host;
-            else if (rotasi.Count > 0) masalah = MasalahFile(string.Join(", ", rotasi.ToArray()), out info);
-
-            infoSumber.Text = masalah == null ? info : "";     // peringatannya sudah menyebut umur password
-            teksPeringatan.Text = masalah ?? "";
-            tindakan.Text = File.Exists(k.PathFilePassword) ? "Buka file" : "Pilih file";
-            peringatan.Visible = masalah != null;
+            k = baru;
+            status.Text = k.DariSalinan ? PESAN_SALINAN : pesan;
+            SiapkanKolom();
+            IsiTabel();
         }
 
-        // null kalau tidak ada masalah.
-        string MasalahFile(string akun, out string info)
+        // Berjalan di latar belakang, supaya folder jaringan yang lambat tidak membekukan jendela.
+        async void PeriksaBerkas()
         {
-            info = "";
-            if (!File.Exists(k.PathFilePassword)) return "File password " + akun + " belum ada.";
+            if (memeriksa) return;
+            memeriksa = true;
             try
             {
-                DataRotasi d = new SumberFile(k.PathFilePassword).Baca();
-                if (d.Isi.Count == 0) return "Tidak ada password yang terbaca di file.";
-                DateTime? waktu = d.WaktuTerbaru;
-                if (!waktu.HasValue) { info = "Password rotasi: tanpa waktu"; return null; }
-                info = "Password rotasi: " + waktu.Value.ToString("dd-MM-yyyy HH:mm");
-                if (!Rdp.Lama(waktu, k)) return null;
-                TimeSpan umur = DateTime.Now - waktu.Value;
-                return "Password " + akun + " berumur " + (umur.TotalHours < 48 ? (int)umur.TotalHours + " jam" : (int)umur.TotalDays + " hari")
-                    + ", mungkin sudah diganti.";
+                DateTime waktu = await Task.Run(() => File.GetLastWriteTimeUtc(Konfigurasi.Lokasi));
+                bool ada = waktu.Year > 1601;      // nilai bawaan Windows untuk file yang tidak terjangkau
+                if (ada && waktu != k.Waktu)
+                    Pakai(await Task.Run(() => Konfigurasi.Muat()), "Daftar server diperbarui dari konfigurasi.json.");
+                else if (!ada && Konfigurasi.Bersama) status.Text = PESAN_SALINAN;
+
+                Konfigurasi dipakai;
+                KeadaanSumber s;
+                do
+                {
+                    dipakai = k;
+                    s = await Task.Run(() => KeadaanSumber.Periksa(dipakai));
+                }
+                while (dipakai != k);       // pengaturan diganti selagi menunggu
+                Tampilkan(s);
             }
-            catch (Exception e) { return "File password tidak bisa dibaca. " + e.Message; }
+            catch (Exception e) { status.Text = e.Message; }
+            finally { memeriksa = false; }
+        }
+
+        void Tampilkan(KeadaanSumber s)
+        {
+            filePassword = s.File;
+            infoSumber.Text = s.Masalah == null ? s.Info : "";     // peringatannya sudah menyebut umur password
+            teksPeringatan.Text = s.Masalah ?? "";
+            tindakan.Text = s.File != null ? "Buka file" : "Pilih file";
+            peringatan.Visible = s.Masalah != null;
         }
 
         // Dibuka di Notepad supaya pesan rotasi baru bisa langsung ditempel. Kalau filenya belum ada, pilih dulu.
         void BukaFilePassword(object sender, EventArgs e)
         {
+            string lama = k.FilePassword;
             try
             {
-                if (File.Exists(k.PathFilePassword))
+                if (filePassword != null)
                 {
-                    Process.Start("notepad.exe", "\"" + k.PathFilePassword + "\"");
+                    Process.Start("notepad.exe", "\"" + filePassword + "\"");
                     return;
                 }
                 string path = Ui.PilihFilePassword(this);
                 if (path == null) return;
                 k.FilePassword = path;
                 k.Simpan();
-                waktuKonfigurasi = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
-                PerbaruiInfoSumber();
+                PeriksaBerkas();
             }
-            catch (Exception ex) { Ui.Galat(this, ex); }
-        }
-
-        // ---- konfigurasi
-
-        void Pakai(Konfigurasi baru, string pesan)
-        {
-            k = baru;
-            waktuKonfigurasi = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
-            status.Text = pesan;
-            SiapkanKolom();
-            IsiTabel();
-            PerbaruiInfoSumber();
-        }
-
-        void MuatUlangKalauBerubah()
-        {
-            DateTime waktu = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
-            if (waktu == waktuKonfigurasi) return;
-            waktuKonfigurasi = waktu;
-            try { Pakai(Konfigurasi.Muat(), "konfigurasi.json dimuat ulang."); }
-            catch (Exception e) { status.Text = e.Message; }
+            catch (Exception ex)
+            {
+                k.FilePassword = lama;
+                Ui.Galat(this, ex);
+            }
         }
 
         void BukaPengaturan()
         {
             using (FormPengaturan f = new FormPengaturan(k))
                 if (f.ShowDialog(this) == DialogResult.OK) Pakai(f.Hasil, "Pengaturan tersimpan.");
+            PeriksaBerkas();
+        }
+    }
+
+    // Ringkasan sumber password untuk ditampilkan di jendela utama. Masalah = null kalau semuanya baik.
+    class KeadaanSumber
+    {
+        public string Masalah, Info = "";
+        public string File;     // null kalau filenya tidak bisa dibuka
+
+        public static KeadaanSumber Periksa(Konfigurasi k)
+        {
+            KeadaanSumber s = new KeadaanSumber();
+            List<string> rotasi = new List<string>();
+            foreach (Akun a in k.DaftarAkun) if (a.Rotasi) rotasi.Add(a.Nama);
+            if (rotasi.Count == 0) return s;
+            if (k.PakaiApi) { s.Info = "Password dari API " + new Uri(k.UrlApi).Host; return s; }
+
+            string akun = string.Join(", ", rotasi.ToArray());
+            SumberFile sumber = new SumberFile(k.PathFilePassword);
+            try
+            {
+                DataRotasi d = sumber.Baca();
+                s.File = sumber.Path;
+                DateTime? waktu = d.WaktuTerbaru;
+                if (d.Isi.Count == 0) s.Masalah = "Tidak ada password yang terbaca di file.";
+                else if (!rotasi.Exists(d.Memuat)) s.Masalah = "File password tidak memuat akun " + akun + ".";
+                else if (!waktu.HasValue) s.Info = "Password rotasi: tanpa waktu";
+                else
+                {
+                    s.Info = "Password rotasi: " + waktu.Value.ToString("dd-MM-yyyy HH:mm");
+                    TimeSpan umur = DateTime.Now - waktu.Value;
+                    if (Rdp.Lama(waktu, k))
+                        s.Masalah = "Password " + akun + " berumur " + (umur.TotalHours < 48 ? (int)umur.TotalHours + " jam" : (int)umur.TotalDays + " hari")
+                            + ", mungkin sudah diganti.";
+                }
+            }
+            catch (FileNotFoundException) { s.Masalah = "File password " + akun + " belum ada."; }
+            catch (Exception e)
+            {
+                if (!(e is IOException)) s.File = sumber.Path;      // terbaca, tetapi isinya salah: tawarkan untuk dibuka
+                s.Masalah = "File password: " + e.Message.Split('\n')[0].TrimEnd(':', '.') + ".";
+            }
+            return s;
         }
     }
 
@@ -1194,8 +1434,8 @@ namespace RdpCepat
         public FormPengaturan(Konfigurasi k)
         {
             Hasil = k;
-            Ui.Dasar(this, "Pengaturan RDP Cepat", 640, 700);
-            MinimumSize = new Size(Ui.S(540), Ui.S(580));
+            Ui.Dasar(this, "Pengaturan RDP Cepat", 640, 740);
+            MinimumSize = new Size(Ui.S(540), Ui.S(620));
             StartPosition = FormStartPosition.CenterParent;
             MinimizeBox = false;
             ShowInTaskbar = false;
@@ -1250,18 +1490,25 @@ namespace RdpCepat
             umum.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             Button pilih = Ui.Tombol("Pilih...", PilihFile);
             Button token = Ui.Tombol("Token...", GantiToken);
-            umum.Controls.Add(Ui.Teks("Sumber password rotasi"), 0, 0);
-            umum.Controls.Add(sumberRotasi, 1, 0);
-            umum.Controls.Add(Ui.Teks("File password"), 0, 1);
-            umum.Controls.Add(filePassword, 1, 1);
-            umum.Controls.Add(pilih, 2, 1);
-            umum.Controls.Add(Ui.Teks("Alamat API"), 0, 2);
-            umum.Controls.Add(urlApi, 1, 2);
-            umum.Controls.Add(token, 2, 2);
-            umum.Controls.Add(Ui.Teks("Domain / nama PC"), 0, 3);
-            umum.Controls.Add(domain, 1, 3);
-            umum.Controls.Add(domainOtomatis, 2, 3);
-            umum.Controls.Add(Ui.Teks("Peringatan umur password"), 0, 4);
+            TextBox lokasi = new TextBox();
+            lokasi.ReadOnly = true;
+            lokasi.Text = Konfigurasi.Lokasi;
+            lokasi.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            umum.Controls.Add(Ui.Teks("File konfigurasi"), 0, 0);
+            umum.Controls.Add(lokasi, 1, 0);
+            umum.Controls.Add(Konfigurasi.Bersama ? Ui.Tombol("Pakai lokal", PakaiLokal) : Ui.Tombol("Bagikan...", Bagikan), 2, 0);
+            umum.Controls.Add(Ui.Teks("Sumber password rotasi"), 0, 1);
+            umum.Controls.Add(sumberRotasi, 1, 1);
+            umum.Controls.Add(Ui.Teks("File password"), 0, 2);
+            umum.Controls.Add(filePassword, 1, 2);
+            umum.Controls.Add(pilih, 2, 2);
+            umum.Controls.Add(Ui.Teks("Alamat API"), 0, 3);
+            umum.Controls.Add(urlApi, 1, 3);
+            umum.Controls.Add(token, 2, 3);
+            umum.Controls.Add(Ui.Teks("Domain / nama PC"), 0, 4);
+            umum.Controls.Add(domain, 1, 4);
+            umum.Controls.Add(domainOtomatis, 2, 4);
+            umum.Controls.Add(Ui.Teks("Peringatan umur password"), 0, 5);
             EventHandler sesuaikan = delegate
             {
                 bool api = sumberRotasi.SelectedIndex == 1;
@@ -1278,7 +1525,7 @@ namespace RdpCepat
             umur.Margin = Padding.Empty;
             umur.Controls.Add(batasJam);
             umur.Controls.Add(Ui.Teks("jam"));
-            umum.Controls.Add(umur, 1, 4);
+            umum.Controls.Add(umur, 1, 5);
 
             Button simpan = Ui.Tombol("Simpan", Simpan);
             Button batal = Ui.Tombol("Batal", null);
@@ -1331,6 +1578,55 @@ namespace RdpCepat
             return p;
         }
 
+        // Membuat konfigurasi.json di folder bersama, atau memakai yang sudah ada di sana.
+        void Bagikan(object sender, EventArgs e)
+        {
+            using (SaveFileDialog d = new SaveFileDialog())
+            {
+                d.Title = "Pilih konfigurasi.json di folder bersama, atau folder untuk membuatnya";
+                d.FileName = "konfigurasi.json";
+                d.Filter = "Konfigurasi (*.json)|*.json";
+                d.OverwritePrompt = false;
+                if (d.ShowDialog(this) != DialogResult.OK || d.FileName.Equals(Konfigurasi.LokasiLokal, StringComparison.OrdinalIgnoreCase)) return;
+                Ganti(delegate
+                {
+                    string pesan = Berkas.Ada(d.FileName)
+                        ? "Pakai konfigurasi yang sudah ada di sini?\n" + d.FileName + "\n\nDaftar server dan akun Anda diganti dengan isi file itu."
+                        : "Buat konfigurasi bersama di sini?\n" + d.FileName + "\n\nIsinya disalin dari pengaturan Anda yang tersimpan.";
+                    if (!Hasil.PakaiApi && !Path.IsPathRooted(Hasil.FilePassword))
+                        pesan += "\n\nFile password dengan nama pendek, seperti " + Hasil.FilePassword + ", juga akan dicari di folder itu. "
+                            + "Menaruhnya di sana hanya aman kalau folder itu cuma bisa dibuka oleh orang yang berhak.";
+                    return Setuju(pesan) ? Hasil.PindahKe(d.FileName) : null;
+                });
+            }
+        }
+
+        void PakaiLokal(object sender, EventArgs e)
+        {
+            Ganti(delegate
+            {
+                return Setuju("Berhenti memakai konfigurasi bersama di PC ini?\n\nIsinya disalin ke:\n" + Konfigurasi.LokasiLokal)
+                    ? Hasil.PakaiLokal() : null;
+            });
+        }
+
+        void Ganti(Func<Konfigurasi> kerja)
+        {
+            try
+            {
+                Konfigurasi baru = kerja();
+                if (baru == null) return;
+                Hasil = baru;
+                DialogResult = DialogResult.OK;
+            }
+            catch (Exception ex) { Ui.Galat(this, ex); }
+        }
+
+        bool Setuju(string pesan)
+        {
+            return MessageBox.Show(this, pesan, "RDP Cepat", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+        }
+
         void PilihFile(object sender, EventArgs e)
         {
             string path = Ui.PilihFilePassword(this);
@@ -1373,6 +1669,7 @@ namespace RdpCepat
             try
             {
                 Konfigurasi baru = new Konfigurasi();
+                baru.Waktu = Hasil.Waktu;
                 baru.PakaiApi = sumberRotasi.SelectedIndex == 1;
                 baru.FilePassword = filePassword.Text.Trim().Trim('"');
                 baru.UrlApi = urlApi.Text.Trim();
