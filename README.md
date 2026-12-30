@@ -1,6 +1,6 @@
 # RDP Cepat
 
-Login Remote Desktop sekali klik: satu baris per server, satu tombol per akun.
+Login Remote Desktop sekali klik, untuk banyak server dan banyak akun.
 
 ## Memasang
 
@@ -9,6 +9,15 @@ Login Remote Desktop sekali klik: satu baris per server, satu tombol per akun.
 3. Jalankan `rdp.exe`. Semua isi `konfigurasi.json` juga bisa diubah dari tombol **Pengaturan**.
 
 Untuk rekan satu kantor, cukup bagikan `rdp.exe` dan `konfigurasi.json`. Jangan ikutkan file password.
+
+## Memakai
+
+- **Tombol akun** langsung login dengan akun yang terakhir dipakai di server itu.
+- **Panah di sebelahnya** berisi akun lain.
+- **Bintang** menaruh server di bagian Favorit, paling atas.
+- **Warna kuning** menandai akun administrator atau akun yang passwordnya dirotasi.
+- **Keyboard:** ketik nama server, lalu Enter. Kalau hasilnya lebih dari satu, pilih dengan panah lalu Enter.
+  Ctrl+F kembali ke kotak cari.
 
 ## konfigurasi.json
 
@@ -67,6 +76,7 @@ Saran di sisi API:
 | Password rotasi (mode file) | File txt/JSON, tanpa enkripsi | Tidak |
 | Daftar server dan akun | `konfigurasi.json` | Tidak |
 | Password bersama dan token API | `%LOCALAPPDATA%\rdp-cepat`, terenkripsi per user Windows | Tidak |
+| Favorit dan akun terakhir | `%LOCALAPPDATA%\rdp-cepat\preferensi.json`, per user Windows | Tidak |
 | Password server yang terakhir dibuka | Windows Credential Manager | Tidak |
 
 `.gitignore` mengabaikan semua file kecuali yang didaftarkan di dalamnya.

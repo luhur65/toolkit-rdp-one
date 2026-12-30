@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -26,7 +27,7 @@ using System.Xml.Serialization;
 
 [assembly: AssemblyTitle("RDP Cepat")]
 [assembly: AssemblyProduct("RDP Cepat")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace RdpCepat
 {
@@ -47,6 +48,12 @@ namespace RdpCepat
         public bool Rotasi;     // true: password dari sumber rotasi, false: password bersama
         public Akun() { }
         public Akun(string nama, bool rotasi) { Nama = nama; Rotasi = rotasi; }
+
+        // Akun berkuasa penuh diberi warna berbeda supaya tidak salah klik.
+        public bool Istimewa
+        {
+            get { return Rotasi || Nama.Equals("administrator", StringComparison.OrdinalIgnoreCase); }
+        }
     }
 
     // Isi konfigurasi.json. Tidak memuat rahasia, jadi aman dibagikan bersama exe ke rekan satu kantor.
@@ -165,6 +172,74 @@ namespace RdpCepat
         public string PathFilePassword
         {
             get { return Path.Combine(FolderExe, FilePassword); }
+        }
+    }
+
+    // Favorit dan akun terakhir per server. Milik tiap user, jadi terpisah dari konfigurasi.json
+    // yang dibagikan. Kalau filenya rusak atau hilang, aplikasi mulai lagi dari kosong.
+    class Preferensi
+    {
+        static readonly string Lokasi = Path.Combine(Rahasia.Folder, "preferensi.json");
+        readonly HashSet<string> favorit = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, string> terakhir = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public Preferensi()
+        {
+            try
+            {
+                if (!File.Exists(Lokasi)) return;
+                foreach (Dictionary<string, object> b in Json.Daftar(Json.Urai(File.ReadAllText(Lokasi), "preferensi.json"), "server"))
+                {
+                    string nama = Json.Teks(b, "nama"), akun = Json.Teks(b, "akun");
+                    if (Json.Teks(b, "favorit") == "True") favorit.Add(nama);
+                    if (akun != "") terakhir[nama] = akun;
+                }
+            }
+            catch (Exception) { }
+        }
+
+        public bool Favorit(Server s) { return favorit.Contains(s.Nama); }
+
+        public void BalikFavorit(Server s)
+        {
+            if (!favorit.Remove(s.Nama)) favorit.Add(s.Nama);
+            Simpan();
+        }
+
+        // Akun terakhir di server itu. Kalau belum pernah, akun biasa didahulukan daripada administrator.
+        public Akun AkunUntuk(Server s, List<Akun> daftar)
+        {
+            string nama;
+            Akun a = terakhir.TryGetValue(s.Nama, out nama)
+                ? daftar.Find(delegate(Akun x) { return x.Nama.Equals(nama, StringComparison.OrdinalIgnoreCase); }) : null;
+            return a ?? daftar.Find(delegate(Akun x) { return !x.Istimewa; }) ?? daftar[0];
+        }
+
+        public void CatatLogin(Server s, Akun a)
+        {
+            terakhir[s.Nama] = a.Nama;
+            Simpan();
+        }
+
+        void Simpan()
+        {
+            HashSet<string> nama = new HashSet<string>(favorit, StringComparer.OrdinalIgnoreCase);
+            nama.UnionWith(terakhir.Keys);
+            List<string> baris = new List<string>();
+            foreach (string n in nama)
+            {
+                string akun;
+                terakhir.TryGetValue(n, out akun);
+                baris.Add("    { \"nama\": " + Json.Kutip(n) + ", \"favorit\": " + (favorit.Contains(n) ? "true" : "false")
+                    + ", \"akun\": " + Json.Kutip(akun ?? "") + " }");
+            }
+            try
+            {
+                Directory.CreateDirectory(Rahasia.Folder);
+                File.WriteAllText(Lokasi, "{\r\n  \"server\": [\r\n" + string.Join(",\r\n", baris.ToArray()) + "\r\n  ]\r\n}\r\n");
+            }
+            catch (IOException) { }     // gagal mencatat favorit tidak boleh mengganggu login
+            catch (UnauthorizedAccessException) { }
         }
     }
 
@@ -559,6 +634,14 @@ namespace RdpCepat
     {
         static float skala = 1;
         public static readonly Font Huruf = new Font("Segoe UI", 9.75f);
+        public static readonly Font HurufTebal = new Font("Segoe UI Semibold", 9.75f);
+        public static readonly Font HurufKecil = new Font("Segoe UI", 8.25f);
+
+        public static readonly Color Redup = Color.FromArgb(95, 95, 95);
+        public static readonly Color PeringatanLatar = Color.FromArgb(255, 243, 214);
+        public static readonly Color PeringatanTeks = Color.FromArgb(122, 74, 0);
+        public static readonly Color PeringatanGaris = Color.FromArgb(222, 184, 110);
+        public static readonly Color Biru = Color.FromArgb(24, 86, 140);
 
         public static void Siapkan()
         {
@@ -629,137 +712,371 @@ namespace RdpCepat
             return g;
         }
 
+        // null kalau dibatalkan.
+        public static string PilihFilePassword(IWin32Window pemilik)
+        {
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "Pilih file password rotasi";
+                d.Filter = "File password (*.txt;*.json)|*.txt;*.json|Semua file (*.*)|*.*";
+                return d.ShowDialog(pemilik) == DialogResult.OK ? d.FileName : null;
+            }
+        }
+
         public static void Galat(IWin32Window pemilik, Exception e)
         {
             MessageBox.Show(pemilik, e.Message, "RDP Cepat", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 
-    // Jendela utama: satu baris per server, satu tombol per akun.
+    // Jendela utama. Tiap server punya satu tombol berisi akun yang terakhir dipakai, dan menu untuk
+    // akun lain, jadi lebarnya tetap berapa pun jumlah akunnya.
     class FormUtama : Form
     {
+        const int BINTANG = 0, NAMA = 1, LOGIN = 2, MENU = 3;
+        const string PETUNJUK = "Klik tombol akun untuk login.";
+
         Konfigurasi k;
         DateTime waktuKonfigurasi = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
+        readonly Preferensi preferensi = new Preferensi();
+        readonly TextBox cari = new TextBox();
         readonly DataGridView tabel = Ui.Tabel();
-        readonly Label infoFile = Ui.Baris("");
-        readonly Label status = Ui.Baris("Klik nama akun untuk login.");
+        readonly TableLayoutPanel peringatan = new TableLayoutPanel();
+        readonly Label teksPeringatan = Ui.Teks("");
+        readonly Button tindakan;
+        readonly Label status = Ui.Baris(PETUNJUK);
+        readonly Label infoSumber = Ui.Teks("");
+        readonly ContextMenuStrip menu = new ContextMenuStrip();
+
+        Point sorot = new Point(-1, -1);    // sel di bawah mouse: X kolom, Y baris
+        bool lewatKeyboard;                 // kotak fokus hanya ditampilkan untuk pengguna keyboard
 
         public FormUtama(Konfigurasi konfigurasi)
         {
             k = konfigurasi;
-            Ui.Dasar(this, "RDP Cepat", 680, 590);
-            MinimumSize = new Size(Ui.S(520), Ui.S(320));
+            Ui.Dasar(this, "RDP Cepat", 540, 680);
+            MinimumSize = new Size(Ui.S(420), Ui.S(320));
             StartPosition = FormStartPosition.CenterScreen;
+
+            cari.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            cari.AccessibleName = "Cari server atau alamat";
+            cari.TextChanged += delegate { status.Text = PETUNJUK; IsiTabel(); };
+            cari.KeyDown += TombolDiCari;
 
             tabel.ReadOnly = true;
             tabel.AllowUserToAddRows = false;
             tabel.AllowUserToDeleteRows = false;
             tabel.ColumnHeadersVisible = false;
             tabel.MultiSelect = false;
-            tabel.RowTemplate.Height = Ui.S(36);
+            tabel.ShowCellToolTips = true;
             tabel.DefaultCellStyle.SelectionBackColor = SystemColors.Window;
             tabel.DefaultCellStyle.SelectionForeColor = SystemColors.ControlText;
-            tabel.CellContentClick += KlikTabel;
+            tabel.CellPainting += LukisSel;
+            tabel.CellMouseClick += KlikSel;
+            tabel.CellMouseEnter += delegate(object o, DataGridViewCellEventArgs e)
+            {
+                tabel.Cursor = ServerDi(e.RowIndex) != null && e.ColumnIndex != NAMA ? Cursors.Hand : Cursors.Default;
+                Sorot(e.ColumnIndex, e.RowIndex);
+            };
+            tabel.CellMouseLeave += delegate { Sorot(-1, -1); };
+            tabel.KeyDown += TombolDiTabel;
+            tabel.MouseDown += delegate { lewatKeyboard = false; };
 
-            TableLayoutPanel atas = new TableLayoutPanel();
-            atas.Dock = DockStyle.Fill;
-            atas.AutoSize = true;
-            atas.ColumnCount = 2;
-            atas.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            atas.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            atas.Controls.Add(infoFile, 0, 0);
-            atas.Controls.Add(Ui.Tombol("Pengaturan", delegate { BukaPengaturan(); }), 1, 0);
+            tindakan = Ui.Tombol("", BukaFilePassword);
+            tindakan.BackColor = SystemColors.Control;
+            peringatan.Dock = DockStyle.Fill;
+            peringatan.AutoSize = true;
+            peringatan.Padding = new Padding(Ui.S(6), Ui.S(2), Ui.S(2), Ui.S(2));
+            peringatan.BackColor = Ui.PeringatanLatar;
+            peringatan.ForeColor = Ui.PeringatanTeks;
+            peringatan.ColumnCount = 2;
+            peringatan.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            peringatan.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            peringatan.Controls.Add(teksPeringatan, 0, 0);
+            peringatan.Controls.Add(tindakan, 1, 0);
+
+            infoSumber.ForeColor = Ui.Redup;
 
             TableLayoutPanel isi = new TableLayoutPanel();
             isi.Dock = DockStyle.Fill;
             isi.ColumnCount = 1;
             isi.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            isi.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             isi.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             isi.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            isi.Controls.Add(atas, 0, 0);
-            isi.Controls.Add(tabel, 0, 1);
-            isi.Controls.Add(status, 0, 2);
+            isi.Controls.Add(Baris(1, Ui.Teks("Cari server"), cari, Ui.Tombol("Pengaturan", delegate { BukaPengaturan(); })), 0, 0);
+            isi.Controls.Add(peringatan, 0, 1);
+            isi.Controls.Add(tabel, 0, 2);
+            isi.Controls.Add(Baris(0, status, infoSumber), 0, 3);
             Controls.Add(isi);
 
             // Kedua file bisa diubah di luar aplikasi, jadi dicek setiap jendela aktif lagi.
             Activated += delegate { MuatUlangKalauBerubah(); PerbaruiInfoSumber(); };
+            SiapkanKolom();
             IsiTabel();
+        }
+
+        // Beberapa kontrol dalam satu baris; yang ke-"lebar" mengisi sisa ruang.
+        static Control Baris(int lebar, params Control[] isi)
+        {
+            TableLayoutPanel p = new TableLayoutPanel();
+            p.Dock = DockStyle.Fill;
+            p.AutoSize = true;
+            p.Margin = Padding.Empty;
+            p.ColumnCount = isi.Length;
+            for (int i = 0; i < isi.Length; i++)
+            {
+                p.ColumnStyles.Add(i == lebar ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
+                p.Controls.Add(isi[i], i, 0);
+            }
+            return p;
+        }
+
+        // ---- daftar server
+
+        // Dipanggil lagi hanya kalau daftar akun berubah, karena lebar tombol mengikuti nama terpanjang.
+        void SiapkanKolom()
+        {
+            tabel.Rows.Clear();
+            tabel.Columns.Clear();
+
+            DataGridViewTextBoxColumn bintang = new DataGridViewTextBoxColumn(), nama = new DataGridViewTextBoxColumn();
+            DataGridViewButtonColumn login = new DataGridViewButtonColumn(), lain = new DataGridViewButtonColumn();
+            bool banyakAkun = k.DaftarAkun.Count > 1;
+            login.DefaultCellStyle.Padding = new Padding(0, Ui.S(7), banyakAkun ? 0 : Ui.S(8), Ui.S(7));
+            lain.DefaultCellStyle.Padding = new Padding(0, Ui.S(7), Ui.S(8), Ui.S(7));
+            tabel.Columns.AddRange(bintang, nama, login, lain);
+
+            int lebar = Ui.S(110);
+            foreach (Akun a in k.DaftarAkun)
+                lebar = Math.Max(lebar, TextRenderer.MeasureText(a.Nama, Ui.Huruf).Width + Ui.S(28));
+            Lebar(bintang, Ui.S(40));
+            Lebar(login, Math.Min(lebar, Ui.S(210)));
+            Lebar(lain, Ui.S(40));
+            lain.Visible = banyakAkun;
+        }
+
+        static void Lebar(DataGridViewColumn kolom, int lebar)
+        {
+            kolom.AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
+            kolom.Width = lebar;
         }
 
         void IsiTabel()
         {
-            tabel.Columns.Clear();
-            tabel.Columns.Add("nama", "Server");
-            tabel.Columns.Add("alamat", "Alamat");
-            tabel.Columns[0].FillWeight = 130;
-            tabel.Columns[1].FillWeight = 130;
-            tabel.Columns[1].DefaultCellStyle.ForeColor = Color.DimGray;
-            tabel.Columns[1].DefaultCellStyle.SelectionForeColor = Color.DimGray;
-            foreach (Akun a in k.DaftarAkun)
-            {
-                DataGridViewButtonColumn kolom = new DataGridViewButtonColumn();
-                kolom.Text = a.Nama;
-                kolom.UseColumnTextForButtonValue = true;
-                kolom.Tag = a;
-                kolom.DefaultCellStyle.Padding = new Padding(Ui.S(3));
-                tabel.Columns.Add(kolom);
-            }
+            string kata = cari.Text.Trim();
+            List<Server> favorit = new List<Server>(), lain = new List<Server>();
             foreach (Server s in k.DaftarServer)
+                if (s.Nama.IndexOf(kata, StringComparison.OrdinalIgnoreCase) >= 0
+                    || s.Alamat.IndexOf(kata, StringComparison.OrdinalIgnoreCase) >= 0)
+                    (preferensi.Favorit(s) ? favorit : lain).Add(s);
+
+            tabel.Rows.Clear();
+            if (favorit.Count > 0)
             {
-                int i = tabel.Rows.Add(s.Nama, s.Alamat == "" ? "(belum diisi)" : s.Alamat);
-                tabel.Rows[i].Tag = s;
+                TambahJudul("Favorit");
+                favorit.ForEach(TambahServer);
+                if (lain.Count > 0) TambahJudul("Server lain");
             }
-            tabel.ClearSelection();
+            lain.ForEach(TambahServer);
+            // Tombol panah di keyboard mulai dari server pertama, bukan dari baris judul.
+            for (int i = 0; i < tabel.Rows.Count; i++)
+                if (ServerDi(i) != null) { tabel.CurrentCell = tabel.Rows[i].Cells[NAMA]; break; }
+
             if (k.DaftarServer.Count == 0) status.Text = "Belum ada server. Klik Pengaturan untuk menambah.";
+            else if (tabel.Rows.Count == 0) status.Text = "Tidak ada server yang cocok dengan \"" + kata + "\".";
+            else if (kata != "") status.Text = favorit.Count + lain.Count + " server cocok.";
         }
 
-        void MuatUlangKalauBerubah()
+        void TambahJudul(string teks)
         {
-            DateTime waktu = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
-            if (waktu == waktuKonfigurasi) return;
-            waktuKonfigurasi = waktu;
-            try
-            {
-                k = Konfigurasi.Muat();
-                status.Text = "konfigurasi.json dimuat ulang.";
-                IsiTabel();
-            }
-            catch (Exception e) { status.Text = e.Message; }
+            DataGridViewRow b = tabel.Rows[tabel.Rows.Add()];
+            b.Height = Ui.S(30);
+            b.Cells[LOGIN] = new DataGridViewTextBoxCell();
+            b.Cells[MENU] = new DataGridViewTextBoxCell();
+            b.Cells[NAMA].Value = teks;
+            b.Cells[NAMA].Style.Font = Ui.HurufKecil;
+            b.Cells[NAMA].Style.ForeColor = b.Cells[NAMA].Style.SelectionForeColor = Ui.Redup;
+            b.Cells[NAMA].Style.Alignment = DataGridViewContentAlignment.BottomLeft;
         }
 
-        void PerbaruiInfoSumber()
+        void TambahServer(Server s)
         {
-            infoFile.ForeColor = SystemColors.ControlText;
-            if (k.DaftarAkun.TrueForAll(delegate(Akun a) { return !a.Rotasi; })) { infoFile.Text = ""; return; }
-            if (k.PakaiApi) { infoFile.Text = "Password rotasi: API " + new Uri(k.UrlApi).Host; return; }
-
-            infoFile.ForeColor = Color.Firebrick;
-            if (!File.Exists(k.PathFilePassword))
-            {
-                infoFile.Text = "File password belum ada: " + Path.GetFileName(k.PathFilePassword);
-                return;
-            }
-            try
-            {
-                DataRotasi d = new SumberFile(k.PathFilePassword).Baca();
-                if (d.Isi.Count == 0) { infoFile.Text = "Tidak ada password yang terbaca di file."; return; }
-
-                DateTime? waktu = d.WaktuTerbaru;
-                bool lama = Rdp.Lama(waktu, k);
-                infoFile.Text = "File password: " + (waktu.HasValue ? waktu.Value.ToString("dd-MM-yyyy HH:mm") : "tanpa waktu")
-                    + (lama ? " (mungkin sudah diganti)" : "");
-                if (!lama) infoFile.ForeColor = SystemColors.ControlText;
-            }
-            catch (Exception e) { infoFile.Text = "File password tidak bisa dibaca: " + e.Message; }
+            DataGridViewRow b = tabel.Rows[tabel.Rows.Add()];
+            b.Tag = s;
+            b.Height = Ui.S(46);
+            bool favorit = preferensi.Favorit(s);
+            b.Cells[BINTANG].Value = favorit ? "Favorit" : "Bukan favorit";     // dibaca oleh screen reader
+            b.Cells[BINTANG].ToolTipText = favorit ? "Hapus dari favorit" : "Jadikan favorit";
+            b.Cells[NAMA].Value = s.Nama;
+            b.Cells[MENU].Value = "Pilih akun lain";
+            b.Cells[MENU].ToolTipText = "Pilih akun lain";
+            TulisAkun(b, s);
         }
 
-        void KlikTabel(object sender, DataGridViewCellEventArgs e)
+        void TulisAkun(DataGridViewRow b, Server s)
+        {
+            Akun a = preferensi.AkunUntuk(s, k.DaftarAkun);
+            b.Cells[LOGIN].Value = a.Nama;
+        }
+
+        Server ServerDi(int baris)
+        {
+            return baris >= 0 && baris < tabel.Rows.Count ? tabel.Rows[baris].Tag as Server : null;
+        }
+
+        void Sorot(int kolom, int baris)
+        {
+            Point lama = sorot;
+            sorot = new Point(kolom, baris);
+            if (lama.X >= 0 && lama.Y >= 0 && lama.Y < tabel.Rows.Count) tabel.InvalidateCell(lama.X, lama.Y);
+            if (kolom >= 0 && baris >= 0) tabel.InvalidateCell(kolom, baris);
+        }
+
+        // Digambar sendiri supaya nama dan alamat bisa dua baris, dan tidak bergantung pada simbol di font.
+        void LukisSel(object sender, DataGridViewCellPaintingEventArgs e)
         {
             if (e.RowIndex < 0 || e.ColumnIndex < 0) return;
-            Akun akun = tabel.Columns[e.ColumnIndex].Tag as Akun;
-            Server server = tabel.Rows[e.RowIndex].Tag as Server;
-            if (akun == null || server == null) return;
+            Server s = ServerDi(e.RowIndex);
+            if (s == null)
+            {
+                e.Paint(e.CellBounds, DataGridViewPaintParts.All & ~DataGridViewPaintParts.Focus);     // baris judul
+                e.Handled = true;
+                return;
+            }
+            e.PaintBackground(e.CellBounds, true);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            bool disorot = sorot.X == e.ColumnIndex && sorot.Y == e.RowIndex;
+            Rectangle kotak = e.CellBounds;
 
+            if (e.ColumnIndex == NAMA)
+            {
+                kotak.Inflate(-Ui.S(3), -Ui.S(5));
+                const TextFormatFlags dasar = TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix;
+                TextRenderer.DrawText(e.Graphics, s.Nama, Ui.HurufTebal, kotak, SystemColors.ControlText, dasar | TextFormatFlags.Top);
+                TextRenderer.DrawText(e.Graphics, s.Alamat == "" ? "(alamat belum diisi)" : s.Alamat, Ui.HurufKecil, kotak,
+                    Ui.Redup, dasar | TextFormatFlags.Bottom);
+            }
+            else if (e.ColumnIndex == BINTANG)
+            {
+                PointF[] titik = new PointF[10];
+                for (int i = 0; i < 10; i++)
+                {
+                    double jari = Ui.S(i % 2 == 0 ? 80 : 34) / 10.0, sudut = Math.PI * (i / 5.0 - 0.5);
+                    titik[i] = new PointF(kotak.X + kotak.Width / 2f + (float)(jari * Math.Cos(sudut)),
+                        kotak.Y + kotak.Height / 2f + (float)(jari * Math.Sin(sudut)));
+                }
+                bool favorit = preferensi.Favorit(s);
+                if (favorit) using (Brush b = new SolidBrush(Ui.Biru)) e.Graphics.FillPolygon(b, titik);
+                using (Pen p = new Pen(favorit || disorot ? Ui.Biru : Color.FromArgb(160, 160, 160), Ui.S(12) / 10f))
+                    e.Graphics.DrawPolygon(p, titik);
+            }
+            else
+            {
+                bool istimewa = e.ColumnIndex == LOGIN && preferensi.AkunUntuk(s, k.DaftarAkun).Istimewa;
+                Color latar = istimewa ? Ui.PeringatanLatar : Color.FromArgb(245, 245, 245);
+                Padding jarak = e.CellStyle.Padding;
+                kotak = new Rectangle(kotak.X + jarak.Left, kotak.Y + jarak.Top,
+                    kotak.Width - jarak.Horizontal - (e.ColumnIndex == LOGIN && tabel.Columns[MENU].Visible ? 0 : 1), kotak.Height - jarak.Vertical - 1);
+                e.Graphics.SmoothingMode = SmoothingMode.None;
+                using (Brush b = new SolidBrush(disorot ? ControlPaint.Dark(latar, -0.42f) : latar)) e.Graphics.FillRectangle(b, kotak);
+                using (Pen p = new Pen(istimewa ? Ui.PeringatanGaris : Color.FromArgb(190, 190, 190))) e.Graphics.DrawRectangle(p, kotak);
+                if (e.ColumnIndex == LOGIN)
+                    TextRenderer.DrawText(e.Graphics, Convert.ToString(e.Value), Ui.Huruf, Rectangle.Inflate(kotak, -Ui.S(6), 0),
+                        istimewa ? Ui.PeringatanTeks : SystemColors.ControlText,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                else
+                {
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    float x = kotak.X + kotak.Width / 2f, y = kotak.Y + kotak.Height / 2f, u = Ui.S(4);
+                    using (Pen p = new Pen(Ui.Redup, Ui.S(15) / 10f))
+                        e.Graphics.DrawLines(p, new[] { new PointF(x - u, y - u / 2), new PointF(x, y + u / 2), new PointF(x + u, y - u / 2) });
+                }
+            }
+
+            if (lewatKeyboard && tabel.Focused && tabel.CurrentCell != null && tabel.CurrentCell.ColumnIndex == e.ColumnIndex && tabel.CurrentCell.RowIndex == e.RowIndex)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(kotak, -2, -2));
+            e.Handled = true;
+        }
+
+        // ---- klik dan keyboard
+
+        // Seluruh sel bisa diklik, sama dengan area yang menyala saat disorot mouse.
+        void KlikSel(object sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) Jalankan(e.ColumnIndex, e.RowIndex);
+        }
+
+        void Jalankan(int kolom, int baris)
+        {
+            Server s = ServerDi(baris);
+            if (s == null) return;
+            if (kolom == LOGIN) Login(s, preferensi.AkunUntuk(s, k.DaftarAkun));
+            else if (kolom == MENU) BukaMenu(baris, s);
+            else if (kolom == BINTANG)
+            {
+                preferensi.BalikFavorit(s);
+                int posisi = tabel.FirstDisplayedScrollingRowIndex;
+                IsiTabel();
+                if (posisi >= 0 && posisi < tabel.Rows.Count) tabel.FirstDisplayedScrollingRowIndex = posisi;
+            }
+        }
+
+        void BukaMenu(int baris, Server s)
+        {
+            Akun dipakai = preferensi.AkunUntuk(s, k.DaftarAkun);
+            menu.Items.Clear();
+            foreach (Akun a in k.DaftarAkun)
+            {
+                Akun pilihan = a;
+                ToolStripMenuItem m = new ToolStripMenuItem(a.Nama.Replace("&", "&&"));
+                m.Font = Ui.Huruf;
+                m.Checked = a == dipakai;
+                if (a.Istimewa) m.ForeColor = Ui.PeringatanTeks;
+                m.Click += delegate { Login(s, pilihan); };
+                menu.Items.Add(m);
+            }
+            Rectangle r = tabel.GetCellDisplayRectangle(MENU, baris, false);
+            menu.Show(tabel, new Point(r.Right - Ui.S(8), r.Bottom - Ui.S(6)), ToolStripDropDownDirection.BelowLeft);
+        }
+
+        void TombolDiCari(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape) cari.Clear();
+            else if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Down)
+            {
+                List<int> cocok = new List<int>();
+                for (int i = 0; i < tabel.Rows.Count; i++) if (ServerDi(i) != null) cocok.Add(i);
+                if (cocok.Count == 0) return;
+                lewatKeyboard = true;
+                tabel.CurrentCell = tabel.Rows[cocok[0]].Cells[LOGIN];
+                tabel.Focus();
+                // Enter langsung login hanya kalau hasilnya tinggal satu, supaya tidak masuk ke server yang salah.
+                if (e.KeyCode == Keys.Enter && cocok.Count == 1)
+                    Login(ServerDi(cocok[0]), preferensi.AkunUntuk(ServerDi(cocok[0]), k.DaftarAkun));
+            }
+            else return;
+            e.Handled = e.SuppressKeyPress = true;
+        }
+
+        void TombolDiTabel(object sender, KeyEventArgs e)
+        {
+            lewatKeyboard = true;
+            if ((e.KeyCode != Keys.Enter && e.KeyCode != Keys.Space) || tabel.CurrentCell == null) return;
+            e.Handled = true;
+            Jalankan(tabel.CurrentCell.ColumnIndex, tabel.CurrentCell.RowIndex);
+        }
+
+        protected override bool ProcessCmdKey(ref Message m, Keys tombol)
+        {
+            if (tombol != (Keys.Control | Keys.F)) return base.ProcessCmdKey(ref m, tombol);
+            cari.Focus();
+            cari.SelectAll();
+            return true;
+        }
+
+        void Login(Server server, Akun akun)
+        {
             if (server.Alamat == "")
             {
                 if (MessageBox.Show(this, "Alamat " + server.Nama + " belum diisi. Buka Pengaturan sekarang?", "RDP Cepat",
@@ -768,24 +1085,95 @@ namespace RdpCepat
             }
             try
             {
-                status.Text = Rdp.Login(this, k, server, akun)
-                    ? DateTime.Now.ToString("HH:mm:ss") + "  Membuka " + server.Nama + " sebagai " + akun.Nama
-                    : "Login dibatalkan.";
+                if (!Rdp.Login(this, k, server, akun)) { status.Text = "Login dibatalkan."; return; }
+                status.Text = "Membuka " + server.Nama + " sebagai " + akun.Nama;
+                preferensi.CatatLogin(server, akun);
+                foreach (DataGridViewRow b in tabel.Rows) if (b.Tag == server) TulisAkun(b, server);
             }
             catch (Exception ex) { Ui.Galat(this, ex); }
+        }
+
+        // ---- sumber password
+
+        void PerbaruiInfoSumber()
+        {
+            List<string> rotasi = new List<string>();
+            foreach (Akun a in k.DaftarAkun) if (a.Rotasi) rotasi.Add(a.Nama);
+            string masalah = null, info = "";
+            if (rotasi.Count > 0 && k.PakaiApi) info = "Password dari API " + new Uri(k.UrlApi).Host;
+            else if (rotasi.Count > 0) masalah = MasalahFile(string.Join(", ", rotasi.ToArray()), out info);
+
+            infoSumber.Text = masalah == null ? info : "";     // peringatannya sudah menyebut umur password
+            teksPeringatan.Text = masalah ?? "";
+            tindakan.Text = File.Exists(k.PathFilePassword) ? "Buka file" : "Pilih file";
+            peringatan.Visible = masalah != null;
+        }
+
+        // null kalau tidak ada masalah.
+        string MasalahFile(string akun, out string info)
+        {
+            info = "";
+            if (!File.Exists(k.PathFilePassword)) return "File password " + akun + " belum ada.";
+            try
+            {
+                DataRotasi d = new SumberFile(k.PathFilePassword).Baca();
+                if (d.Isi.Count == 0) return "Tidak ada password yang terbaca di file.";
+                DateTime? waktu = d.WaktuTerbaru;
+                if (!waktu.HasValue) { info = "Password rotasi: tanpa waktu"; return null; }
+                info = "Password rotasi: " + waktu.Value.ToString("dd-MM-yyyy HH:mm");
+                if (!Rdp.Lama(waktu, k)) return null;
+                TimeSpan umur = DateTime.Now - waktu.Value;
+                return "Password " + akun + " berumur " + (umur.TotalHours < 48 ? (int)umur.TotalHours + " jam" : (int)umur.TotalDays + " hari")
+                    + ", mungkin sudah diganti.";
+            }
+            catch (Exception e) { return "File password tidak bisa dibaca. " + e.Message; }
+        }
+
+        // Dibuka di Notepad supaya pesan rotasi baru bisa langsung ditempel. Kalau filenya belum ada, pilih dulu.
+        void BukaFilePassword(object sender, EventArgs e)
+        {
+            try
+            {
+                if (File.Exists(k.PathFilePassword))
+                {
+                    Process.Start("notepad.exe", "\"" + k.PathFilePassword + "\"");
+                    return;
+                }
+                string path = Ui.PilihFilePassword(this);
+                if (path == null) return;
+                k.FilePassword = path;
+                k.Simpan();
+                waktuKonfigurasi = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
+                PerbaruiInfoSumber();
+            }
+            catch (Exception ex) { Ui.Galat(this, ex); }
+        }
+
+        // ---- konfigurasi
+
+        void Pakai(Konfigurasi baru, string pesan)
+        {
+            k = baru;
+            waktuKonfigurasi = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
+            status.Text = pesan;
+            SiapkanKolom();
+            IsiTabel();
+            PerbaruiInfoSumber();
+        }
+
+        void MuatUlangKalauBerubah()
+        {
+            DateTime waktu = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
+            if (waktu == waktuKonfigurasi) return;
+            waktuKonfigurasi = waktu;
+            try { Pakai(Konfigurasi.Muat(), "konfigurasi.json dimuat ulang."); }
+            catch (Exception e) { status.Text = e.Message; }
         }
 
         void BukaPengaturan()
         {
             using (FormPengaturan f = new FormPengaturan(k))
-            {
-                if (f.ShowDialog(this) != DialogResult.OK) return;
-                k = f.Hasil;
-                waktuKonfigurasi = File.GetLastWriteTimeUtc(Konfigurasi.Lokasi);
-                status.Text = "Pengaturan tersimpan.";
-                IsiTabel();
-                PerbaruiInfoSumber();
-            }
+                if (f.ShowDialog(this) == DialogResult.OK) Pakai(f.Hasil, "Pengaturan tersimpan.");
         }
     }
 
@@ -945,12 +1333,8 @@ namespace RdpCepat
 
         void PilihFile(object sender, EventArgs e)
         {
-            using (OpenFileDialog d = new OpenFileDialog())
-            {
-                d.Title = "Pilih file password rotasi";
-                d.Filter = "File password (*.txt;*.json)|*.txt;*.json|Semua file (*.*)|*.*";
-                if (d.ShowDialog(this) == DialogResult.OK) filePassword.Text = d.FileName;
-            }
+            string path = Ui.PilihFilePassword(this);
+            if (path != null) filePassword.Text = path;
         }
 
         void GantiToken(object sender, EventArgs e)
