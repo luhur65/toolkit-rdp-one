@@ -1,0 +1,12 @@
+# Folder ini berisi password, jadi aturannya dibalik: semua file diabaikan,
+# kecuali yang disebut di bawah. File password dengan nama apa pun tidak ikut masuk git.
+# Menambah file sumber baru? Daftarkan di sini.
+*
+
+!.gitignore
+!README.md
+!rdp-cepat.cs
+!rdp.ico
+!build.cmd
+!konfigurasi.contoh.json
+!password-rdp.contoh.json

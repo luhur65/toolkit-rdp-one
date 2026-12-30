@@ -1,0 +1,16 @@
+{
+  "sumber": "file",
+  "file": "password-rdp.txt",
+  "url_api": "https://api.contoh.com/rdp-password",
+  "batas_jam": 24,
+  "domain": "otomatis",
+  "akun": [
+    { "nama": "operator", "password": "bersama" },
+    { "nama": "administrator", "password": "rotasi" }
+  ],
+  "server": [
+    { "nama": "Server Pusat", "alamat": "192.0.2.10" },
+    { "nama": "Server Cabang A", "alamat": "cabang-a" },
+    { "nama": "Server Cabang B", "alamat": "cabang-b.contoh.com:3390" }
+  ]
+}
